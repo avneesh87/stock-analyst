@@ -58,6 +58,7 @@ from notifications import (
     send_email,
     send_telegram,
 )
+from screener_deals import fetch_screener_deals, rank_screener_deals
 from storage import (
     add_to_watchlist,
     begin_quality_screen_refresh,
@@ -2110,6 +2111,109 @@ def render_institutional_tab():
     )
 
 
+def render_screener_deals_tab(deal_type: str):
+    title = "Bulk Deals" if deal_type == "bulk" else "Block Deals"
+    st.subheader(f"Top 40 companies by {title.lower()} value")
+    st.caption(
+        "Previous 7 Nifty 50 trading sessions, excluding today (India time), based on "
+        "Yahoo Finance index history. Unreported sessions may be absent. Buy and sell totals use "
+        "Screener's displayed deal values, which may be rounded, and are shown in ₹ crore. "
+        "Companies are ranked by combined deal value for the selected date."
+    )
+    st.caption(
+        "Sign in with your Screener email and password. Credentials stay in this "
+        "app session and are sent to Screener over HTTPS; do not enter them in chat."
+    )
+    with st.form(key=f"{deal_type}_deals_login"):
+        email = st.text_input("Screener email", key=f"{deal_type}_screener_email")
+        password = st.text_input(
+            "Screener password", type="password", key=f"{deal_type}_screener_password",
+        )
+        submitted = st.form_submit_button(f"Refresh {title} data", type="primary")
+    report_key = f"{deal_type}_deals_report"
+    error_key = f"{deal_type}_deals_error"
+    if submitted:
+        st.session_state.pop(report_key, None)
+        st.session_state.pop(error_key, None)
+        try:
+            with st.spinner(f"Loading recent {title.lower()} from Screener..."):
+                st.session_state[report_key] = fetch_screener_deals(deal_type, email, password)
+        except StockDataError as exc:
+            st.session_state[error_key] = str(exc)
+    if error_key in st.session_state:
+        st.error(st.session_state[error_key])
+        return
+    if report_key not in st.session_state:
+        st.info(f"Enter your Screener credentials and select Refresh {title} data.")
+        return
+    report = st.session_state[report_key]
+    st.caption(
+        f"Source: Screener.in. Checked "
+        f"{report.checked_at.strftime('%d %b %Y %H:%M IST')}. Refresh to update."
+    )
+    for warning in report.warnings:
+        st.warning(warning)
+    if report.checked_at.date() != datetime.now(INDIA_TIME).date():
+        st.info(f"Select Refresh {title} data to load the latest market dates.")
+        return
+    selected_date = st.radio(
+        "Deal date", report.market_dates, index=0, horizontal=True,
+        format_func=lambda value: value.strftime("%d %b %Y"),
+        key=f"{deal_type}_deal_date",
+    )
+    ranked = rank_screener_deals([
+        record for record in report.records if record["Date"] == selected_date
+    ])
+    if ranked.empty:
+        st.info(f"No {title.lower()} are available for {selected_date:%d %b %Y}.")
+    else:
+        st.dataframe(
+            ranked,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Buy Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+                "Sell Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+                "Total Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+        st.download_button(
+            f"Download {title} results",
+            ranked.to_csv(index=False),
+            file_name=f"screener_{deal_type}_deals_{selected_date:%Y-%m-%d}_top40.csv",
+            mime="text/csv",
+            key=f"download_{deal_type}_deals",
+        )
+
+    st.subheader(f"{title}: top 10 over the last 7 market sessions")
+    st.caption(
+        "Buying and selling are ranked separately by the sum of disclosed deal values "
+        "across the seven displayed dates. Totals are not net purchases."
+    )
+    dates = set(report.market_dates)
+    session_records = [record for record in report.records if record["Date"] in dates]
+    buying = rank_screener_deals(session_records, limit=10, rank_by="buy")
+    selling = rank_screener_deals(session_records, limit=10, rank_by="sell")
+    buy_column, sell_column = st.columns(2)
+    for column, heading, table in (
+        (buy_column, "Top 10 companies by buying", buying),
+        (sell_column, "Top 10 companies by selling", selling),
+    ):
+        with column:
+            st.markdown(f"**{heading}**")
+            if table.empty:
+                st.info("No deals are available for this ranking.")
+                continue
+            st.dataframe(
+                table, hide_index=True, width="stretch",
+                column_config={
+                    "Buy Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+                    "Sell Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+                    "Total Value (₹ Cr)": st.column_config.NumberColumn(format="%.2f"),
+                },
+            )
+
+
 st.title("📈 AI Indian Stock Analyst")
 st.caption(
     "Live online research, sentiment, technicals, peers, portfolio, "
@@ -2124,6 +2228,8 @@ notification_credentials = render_notification_sidebar()
     watchlist_tab,
     top_picks_tab,
     quality_screen_tab,
+    bulk_deals_tab,
+    block_deals_tab,
     ipo_screen_tab,
     institutional_tab,
     metal_prices_tab,
@@ -2135,6 +2241,8 @@ notification_credentials = render_notification_sidebar()
         "Watchlist & Alerts",
         "Top 10 Picks",
         "Quality Screen",
+        "Bulk Deals",
+        "Block Deals",
         "IPO Screening",
         "FII/DII buying stock",
         "Gold & Silver Price",
@@ -2155,6 +2263,10 @@ with top_picks_tab:
     render_top_picks_tab()
 with quality_screen_tab:
     render_quality_screen_tab()
+with bulk_deals_tab:
+    render_screener_deals_tab("bulk")
+with block_deals_tab:
+    render_screener_deals_tab("block")
 with ipo_screen_tab:
     render_ipo_screen_tab()
 with institutional_tab:
