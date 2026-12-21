@@ -5,7 +5,6 @@ from datetime import date, datetime
 import math
 import re
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 import pandas as pd
@@ -18,6 +17,7 @@ IPO_LIST_URL = "https://webnodejs.chittorgarh.com/cloud/index/ipo-read/mainline"
 IPO_SOURCE_URL = (
     "https://www.chittorgarh.com/report/ipo-in-india-list-main-board-sme/82/mainboard/"
 )
+IPO_GMP_URL = "https://ipoguide.in/gmp.php?filter=ipo"
 INDIA_TIME = ZoneInfo("Asia/Kolkata")
 
 
@@ -54,7 +54,6 @@ class OpenIPO:
     sector_peer_pe: float | None = None
     sector_peer_count: int = 0
     gmp: GMPQuote | None = None
-    gmp_url: str | None = None
     allotment_date: date | None = None
 
 
@@ -264,35 +263,67 @@ def _sector_context(soup: BeautifulSoup) -> tuple[str, float | None, int]:
     return "Unavailable", None, 0
 
 
-def parse_gmp_quote(html: str, source_url: str) -> GMPQuote:
+def _normalized_ipo_name(name: str) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
+    normalized = re.sub(r"\s+(?:open|closing today|draft)$", "", normalized)
+    return re.sub(r"(?:\s+(?:limited|ltd|ipo))+$", "", normalized)
+
+
+def parse_ipo_guide_gmp(html: str, name: str, source_url: str) -> GMPQuote:
     soup = BeautifulSoup(html, "html.parser")
+    target_name = _normalized_ipo_name(name)
     for table in soup.find_all("table"):
         rows = [
             [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])]
             for row in table.find_all("tr")
         ]
-        if not rows or "GMP Date" not in rows[0] or "GMP" not in rows[0]:
+        if not rows or not any("IPO / Company" in heading for heading in rows[0]):
             continue
-        date_index, gmp_index = rows[0].index("GMP Date"), rows[0].index("GMP")
-        if len(rows) < 2 or len(rows[1]) <= max(date_index, gmp_index):
+        company_index = next(
+            (i for i, heading in enumerate(rows[0]) if "IPO / Company" in heading),
+            None,
+        )
+        gmp_index = next(
+            (i for i, heading in enumerate(rows[0]) if "GMP" in heading and "%" in heading),
+            None,
+        )
+        if company_index is None or gmp_index is None:
             break
-        raw = rows[1][gmp_index].replace("\u2212", "-")
-        match = re.match(r"^\s*([+-]?)\s*(?:\u20b9|INR|Rs\.?)\s*([+-]?\d[\d,]*(?:\.\d+)?)", raw)
-        if match:
-            value = _number(match.group(2))
-            if value is not None:
-                if match.group(1) == "-":
-                    value = -abs(value)
-                percent_match = re.search(r"\(\s*([+-]?\d+(?:\.\d+)?)\s*%\s*\)", raw)
-                percentage = _number(percent_match.group(1)) if percent_match else None
-                return GMPQuote(
-                    value, rows[1][date_index], source_url,
-                    percentage=percentage,
-                )
-        break
+        for row in rows[1:]:
+            if len(row) <= max(company_index, gmp_index):
+                continue
+            if _normalized_ipo_name(row[company_index]) != target_name:
+                continue
+            raw = row[gmp_index].replace("\u2212", "-")
+            match = re.search(
+                r"(?<![\w])([+-]?)\s*(?:\u20b9|INR|Rs\.?)\s*"
+                r"([+-]?\d[\d,]*(?:\.\d+)?)",
+                raw,
+            )
+            if match is None:
+                break
+            value = _number(match.group(2).lstrip("+"))
+            if value is None:
+                break
+            if match.group(1) == "-":
+                value = -abs(value)
+            percent_match = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", raw)
+            percentage = (
+                _number(percent_match.group(1).lstrip("+"))
+                if percent_match else None
+            )
+            time_match = re.search(
+                r"\b\d{1,2}\s+[A-Za-z]{3},?\s+\d{1,2}:\d{2}\b", raw,
+            )
+            quoted_at = time_match.group(0) if time_match else "Unavailable"
+            return GMPQuote(value, quoted_at, source_url, percentage=percentage)
+        return GMPQuote(
+            None, "Unavailable", source_url,
+            f"No GMP quote was found for {name} on the source page.",
+        )
     return GMPQuote(
         None, "Unavailable", source_url,
-        "No readable GMP quote was found; the source may not have published a quote or its layout changed.",
+        "No readable IPO Guide GMP table was found; the source layout may have changed.",
     )
 
 
@@ -344,6 +375,10 @@ def parse_ipo_detail(
                 match = re.fullmatch(r"[^\d]*([\d,]+(?:\.\d+)?)\s*Cr\.?", cells[2])
                 if match:
                     market_cap = _number(match.group(1))
+    for label in soup.select("dl dt"):
+        value = label.find_next_sibling("dd")
+        if value is not None:
+            details[label.get_text(" ", strip=True)] = value.get_text(" ", strip=True)
 
     listing = details.get("Listing At", "")
     if "SME" in listing.upper() or not re.search(r"\b(BSE|NSE)\b", listing):
@@ -371,17 +406,6 @@ def parse_ipo_detail(
         )
         if assessment.verdict == "APPLY CANDIDATE":
             assessment.verdict = "CAUTION"
-    gmp_url = None
-    for link in soup.find_all("a", href=True):
-        candidate = str(link["href"])
-        parsed = urlparse(candidate)
-        if (
-            parsed.scheme == "https"
-            and parsed.netloc == "www.investorgain.com"
-            and parsed.path.startswith("/chr-gmp/")
-        ):
-            gmp_url = candidate
-            break
     annual_periods = [period for period in periods if (period.month, period.day) == (3, 31)]
     if annual_periods and (reference_date - max(annual_periods)).days > 550:
         assessment.risks.append("The latest full-year financials are more than 550 days old.")
@@ -397,7 +421,6 @@ def parse_ipo_detail(
         sector=sector,
         sector_peer_pe=peer_pe,
         sector_peer_count=peer_count,
-        gmp_url=gmp_url,
         allotment_date=allotment_date,
     )
 
@@ -432,6 +455,10 @@ def screen_open_mainboard_ipos(
 
     issues = []
     warnings = []
+    gmp_page_fetched = False
+    gmp_html = ""
+    gmp_source_url = IPO_GMP_URL
+    gmp_fetch_note = ""
     seen = set()
     for item in payload["ipoList"]:
         if not isinstance(item, dict) or not isinstance(item.get("ipo_status"), str):
@@ -476,18 +503,22 @@ def screen_open_mainboard_ipos(
         except StockDataError as exc:
             warnings.append(f"{name}: assessment unavailable: {exc}")
         else:
-            if issue.gmp_url:
+            if not gmp_page_fetched and not gmp_fetch_note:
                 try:
-                    response = _fetch(issue.gmp_url)
-                    issue.gmp = parse_gmp_quote(response.text, response.url)
+                    response = _fetch(IPO_GMP_URL)
+                    gmp_html = response.text
+                    gmp_source_url = response.url
+                    gmp_page_fetched = True
                 except StockDataError as exc:
-                    issue.gmp = GMPQuote(
-                        None, "Unavailable", issue.gmp_url, str(exc),
-                    )
+                    gmp_fetch_note = str(exc)
+            if gmp_fetch_note:
+                issue.gmp = GMPQuote(None, "Unavailable", gmp_source_url, gmp_fetch_note)
+            elif gmp_page_fetched:
+                issue.gmp = parse_ipo_guide_gmp(gmp_html, issue.name, gmp_source_url)
             else:
                 issue.gmp = GMPQuote(
-                    None, "Unavailable", issue.url,
-                    "No linked InvestorGain GMP source was found on the IPO page.",
+                    None, "Unavailable", IPO_GMP_URL,
+                    "IPO Guide GMP data was not fetched.",
                 )
             issue.status = "Upcoming" if status == "upcoming" else "Open"
             if status == "upcoming":
