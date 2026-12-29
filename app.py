@@ -37,6 +37,13 @@ from analytics import (
     to_crore,
     value_portfolio,
 )
+from corporate_actions import (
+    INDIA_TIME as CORPORATE_ACTIONS_TIME,
+    LOOKAHEAD_DAYS,
+    LOOKBACK_DAYS,
+    NSE_CORPORATE_ACTIONS_PAGE,
+    fetch_corporate_actions,
+)
 from ipo_screening import (
     INDIA_TIME,
     IPO_SOURCE_URL,
@@ -126,6 +133,11 @@ def cached_industry_pe(symbol: str):
 @st.cache_data(ttl=900, show_spinner=False)
 def cached_open_ipos(today):
     return screen_open_mainboard_ipos(today, include_upcoming=True)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_corporate_actions(today):
+    return fetch_corporate_actions(today)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1471,6 +1483,71 @@ def render_ipo_screen_tab():
             )
 
 
+def render_split_bonus_tab():
+    if st.session_state.get("main_tab") != "Split/Bonus":
+        return
+
+    st.subheader("Upcoming stock splits and bonus issues")
+    st.caption(
+        "Open lists actions with ex-dates today through the next 90 days. "
+        "Closed lists actions whose ex-dates fell within the previous 7 days. "
+        "Closing date uses the book-closure end date, or the record date when "
+        "no book-closure end date is available."
+    )
+    st.link_button("View NSE corporate actions", NSE_CORPORATE_ACTIONS_PAGE)
+    if st.button("Refresh Split/Bonus actions", type="primary"):
+        cached_corporate_actions.clear()
+
+    status = st.radio(
+        "Action status", ["Open", "Closed"], horizontal=True,
+        key="split_bonus_status",
+    )
+    today = datetime.now(CORPORATE_ACTIONS_TIME).date()
+    try:
+        with st.spinner("Loading bonus and stock-split actions from NSE..."):
+            report = cached_corporate_actions(today)
+    except StockDataError as exc:
+        st.error(str(exc))
+        return
+
+    st.caption(
+        f"Source checked at {report.checked_at.strftime('%d %b %Y %H:%M IST')}. "
+        "Results are cached for up to 15 minutes."
+    )
+    if status == "Open":
+        actions_to_show = [
+            action for action in report.actions
+            if today <= action.ex_date <= today + timedelta(days=LOOKAHEAD_DAYS)
+        ]
+    else:
+        week_ago = today - timedelta(days=LOOKBACK_DAYS)
+        actions_to_show = [
+            action for action in report.actions
+            if week_ago <= action.ex_date < today
+        ]
+    if not actions_to_show:
+        st.info(f"No {status.lower()} bonus or stock-split actions were found.")
+        return
+
+    actions = pd.DataFrame(
+        [
+            {
+                "Company": action.company,
+                "Symbol": action.symbol,
+                "Type": action.action_type,
+                "Details": action.details,
+                "Ex date": action.ex_date.strftime("%d %b %Y"),
+                "Closing / record date": (
+                    action.closing_date.strftime("%d %b %Y")
+                    if action.closing_date else "Unavailable"
+                ),
+            }
+            for action in actions_to_show
+        ]
+    )
+    st.dataframe(actions, hide_index=True, width="stretch")
+
+
 def fetch_indian_bullion_spot():
     """Fetch daily Indian bullion benchmark rates from IBJA."""
     response = requests.get("https://ibjarates.com", timeout=20)
@@ -2217,7 +2294,8 @@ def render_screener_deals_tab(deal_type: str):
 st.title("📈 AI Indian Stock Analyst")
 st.caption(
     "Live online research, sentiment, technicals, peers, portfolio, "
-    "watchlist alerts, Nifty screening, quarterly quality filtering, and open/upcoming IPOs."
+    "watchlist alerts, Nifty screening, quarterly quality filtering, IPOs, "
+    "and upcoming stock splits/bonus issues."
 )
 
 notification_credentials = render_notification_sidebar()
@@ -2231,6 +2309,7 @@ notification_credentials = render_notification_sidebar()
     bulk_deals_tab,
     block_deals_tab,
     ipo_screen_tab,
+    split_bonus_tab,
     institutional_tab,
     metal_prices_tab,
 ) = st.tabs(
@@ -2244,6 +2323,7 @@ notification_credentials = render_notification_sidebar()
         "Bulk Deals",
         "Block Deals",
         "IPO Screening",
+        "Split/Bonus",
         "FII/DII buying stock",
         "Gold & Silver Price",
     ],
@@ -2269,6 +2349,8 @@ with block_deals_tab:
     render_screener_deals_tab("block")
 with ipo_screen_tab:
     render_ipo_screen_tab()
+with split_bonus_tab:
+    render_split_bonus_tab()
 with institutional_tab:
     render_institutional_tab()
 with metal_prices_tab:
